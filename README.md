@@ -1,10 +1,10 @@
 # sealer
 
-[![Go reference](https://pkg.go.dev/badge/github.com/andreyvit/sealer.svg)](https://pkg.go.dev/github.com/andreyvit/sealer) ![under 350 LOC](https://img.shields.io/badge/size-%3C350%20LOC-green) [![Go Report Card](https://goreportcard.com/badge/github.com/andreyvit/sealer)](https://goreportcard.com/report/github.com/andreyvit/sealer)
+[![Go reference](https://pkg.go.dev/badge/github.com/andreyvit/sealer.svg)](https://pkg.go.dev/github.com/andreyvit/sealer) [![Go Report Card](https://goreportcard.com/badge/github.com/andreyvit/sealer)](https://goreportcard.com/report/github.com/andreyvit/sealer)
 
 Provides io.Writer and io.Reader that transparently compresses and encrypts a stream of data using the modern best practices: zstd and ChaCha20-Poly1305 AEAD with an ephemeral key.
 
-Has only two dependencies:
+Has only two direct dependencies:
 
 * [golang.org/x/crypto/chacha20poly1305](https://pkg.go.dev/golang.org/x/crypto/chacha20poly1305)
 * [github.com/klauspost/compress/zstd](https://pkg.go.dev/github.com/klauspost/compress/zstd) (has zero dependencies), will be replaced with `compress/zstd` from stdlib [once this accepted Go proposal lands](https://github.com/golang/go/issues/62513).
@@ -24,14 +24,60 @@ Install:
 go get github.com/andreyvit/sealer@latest
 ```
 
-and then:
+### Complete round trip
 
 ```go
+package main
+
 import (
+	"bytes"
+	cryptoRand "crypto/rand"
+	"fmt"
+	"io"
+
 	"github.com/andreyvit/sealer"
 )
+
+func main() {
+	key := &sealer.Key{}
+	copy(key.ID[:], "example-key")
+	if _, err := io.ReadFull(cryptoRand.Reader, key.Key[:]); err != nil {
+		panic(err)
+	}
+	var encrypted bytes.Buffer
+	prefix := []byte("MYFILE1")
+	w, err := sealer.Seal(&encrypted, key, prefix, sealer.SealOptions{})
+	if err != nil {
+		panic(err)
+	}
+	if _, err := w.Write([]byte("hello")); err != nil {
+		panic(err)
+	}
+	if err := w.Close(); err != nil {
+		panic(err)
+	} // writes the final chunk
+	input := bytes.NewReader(encrypted.Bytes())
+	header := make([]byte, len(prefix))
+	if _, err := io.ReadFull(input, header); err != nil {
+		panic(err)
+	}
+	o, err := sealer.Prepare(input, header) // input is positioned after the prefix
+	if err != nil {
+		panic(err)
+	}
+	r, err := o.Open(key)
+	if err != nil {
+		panic(err)
+	}
+	plain, err := io.ReadAll(r)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(string(plain)) // hello
+}
 ```
 
+Keep the key separate from the encrypted data. This example generates an ephemeral demo key; persist the key securely to reopen data later.
 
 ### Generating a key
 
@@ -45,7 +91,7 @@ _, err := io.ReadFull(cryptoRand.Reader, key.Key[:])
 if err != nil {
 	panic(err)
 }
-````
+```
 
 32 bytes of Key ID is enough to hold an integer (or four), a UUID (or two), a string name, or SHA-256 hash of any data — the usage is up to you.
 
@@ -73,12 +119,14 @@ err = w.Close()
 if err != nil {
 	panic(err)
 }
-````
+```
 
 If you provide a prefix, `sealer.Seal` will write it to the beginning of the file.
 
 
 ### Opening (aka decrypting)
+
+Read the prefix from `inputReader` before calling `Prepare`; pass those exact bytes as `prefix`. The complete example above shows the required order.
 
 Example:
 
