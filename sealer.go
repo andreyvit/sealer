@@ -22,15 +22,6 @@ const (
 	overhead   = chacha20poly1305.Overhead
 )
 
-// Key is a user-provided encrypted key. It is used once per sealing operation,
-// to encapsulate (i.e. encrypt) an ephemeral file key. You can generate the key
-// bytes by reading from crypto/rand.Reader. NIST recommends that you limit
-// using a single key to no more than 2^32 Seal operations.
-type Key struct {
-	ID  [IDSize]byte
-	Key [KeySize]byte
-}
-
 type SealOptions struct {
 	ChunkSize    int
 	ZstdLevel    int
