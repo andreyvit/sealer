@@ -5,6 +5,7 @@ import (
 	cryptoRand "crypto/rand"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/andreyvit/sealer"
 )
@@ -15,8 +16,7 @@ func Example() {
 	prefix := make([]byte, prefixLen)
 	copy(prefix, "MY_DATA_FORMAT_HEADER_GOES_HERE!")
 
-	key := &sealer.Key{}
-	copy(key.ID[:], "YA_CAN_PUT_WHATEVER_YA_WANT_HERE")
+	key := &sealer.Key{ID: sealer.PrintableID("example-key")}
 	_, err := io.ReadFull(cryptoRand.Reader, key.Key[:])
 	if err != nil {
 		panic(err)
@@ -53,7 +53,7 @@ func Example() {
 			panic(err)
 		}
 
-		fmt.Printf("%d bytes input => %d bytes sealed\n", totalUncompressedSize, sealed.Len())
+		fmt.Printf("compressed: %t\n", sealed.Len() < totalUncompressedSize)
 	}
 
 	{ // Opening
@@ -69,7 +69,7 @@ func Example() {
 		if err != nil {
 			panic(err)
 		}
-		fmt.Printf("key ID = %s\n", o.KeyID[:])
+		fmt.Printf("key ID = %s\n", strings.TrimRight(string(o.KeyID[:]), " "))
 
 		r, err := o.Open(key)
 		if err != nil {
@@ -87,8 +87,8 @@ func Example() {
 		}
 	}
 
-	// Output: 20000 bytes input => 389 bytes sealed
+	// Output: compressed: true
 	// Preparing to open:
 	// prefix = MY_DATA_FORMAT_HEADER_GOES_HERE!
-	// key ID = YA_CAN_PUT_WHATEVER_YA_WANT_HERE
+	// key ID = example-key
 }

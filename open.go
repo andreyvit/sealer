@@ -2,9 +2,7 @@ package sealer
 
 import (
 	"crypto/cipher"
-	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"fmt"
 	"io"
 
@@ -12,9 +10,8 @@ import (
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
-// Prepare read a sealed file header and prepares to open it. Crucially,
-// the Openable returned contains a KeyID which you can use to decide
-// which key to provide to the Open method.
+// Prepare reads the header after outerPrefix. The sealed stream must extend
+// to EOF. Use the returned KeyID to select a key for Open.
 func Prepare(in io.Reader, outerPrefix []byte) (*Openable, error) {
 	oplen := len(outerPrefix)
 	prefix := make([]byte, oplen+headerSize)
@@ -25,20 +22,20 @@ func Prepare(in io.Reader, outerPrefix []byte) (*Openable, error) {
 		return nil, err
 	}
 
-	version := int(binary.LittleEndian.Uint32(header[offVersion : offVersion+4]))
-	chunkSize := int(binary.LittleEndian.Uint32(header[offChunkSize : offChunkSize+4]))
+	version := binary.LittleEndian.Uint32(header[offVersion : offVersion+4])
+	chunkSize := binary.LittleEndian.Uint32(header[offChunkSize : offChunkSize+4])
 
 	if version != 0 {
 		return nil, ErrUnsupportedVersion
 	}
-	if chunkSize == 0 || chunkSize > MaxChunkSize {
+	if chunkSize == 0 || chunkSize > uint32(MaxChunkSize) {
 		return nil, ErrChunkSizeTooLarge
 	}
 
 	opn := &Openable{
 		in:        in,
 		prefix:    prefix,
-		chunkSize: chunkSize,
+		chunkSize: int(chunkSize),
 	}
 	copy(opn.KeyID[:], header[offKeyID:offKeyID+IDSize])
 	copy(opn.encapsulated[:], header[offEncKey:headerSize])
@@ -60,7 +57,6 @@ func (opn *Openable) Open(key *Key) (*Reader, error) {
 	if err != nil {
 		return nil, err
 	}
-	// log.Printf("dec: ephemeral key = [%s] %x", hash(ephemeralKey[:]), ephemeralKey[:])
 
 	aead, err := chacha20poly1305.New(ephemeralKey[:])
 	if err != nil {
@@ -90,6 +86,7 @@ func (opn *Openable) Open(key *Key) (*Reader, error) {
 	return r, nil
 }
 
+// Reader returns plaintext. Read to io.EOF before trusting that the stream is complete.
 type Reader struct {
 	decompr *zstd.Decoder
 	dec     decryptor
@@ -151,9 +148,6 @@ func (dec *decryptor) read(prefix []byte) error {
 
 	sealed := dec.readBuf[chunkHeaderSize:n]
 
-	// log.Printf("dec: headerIndex = %d, prefix = %d [%s], nonce = %x", headerIndex, len(prefix), hash(prefix), nonce[:])
-	// log.Printf("dec: sealed = %d [%s]: %x", len(sealed), hash(sealed), sealed)
-
 	buf, err := dec.aead.Open(dec.decBuf[:0], nonce[:], sealed, prefix)
 	if err != nil {
 		return err
@@ -169,18 +163,7 @@ func decapsulate(output []byte, key []byte, encapsulated []byte) error {
 		panic(err)
 	}
 
-	// log.Printf("decapsulate: sealed = [%s]: %x", hash(encapsulated[:]), encapsulated[:])
-	// log.Printf("decapsulate: pre-key = [%s]: %x", hash(encapsulated[nonceSizeX:nonceSizeX+KeySize]), encapsulated[nonceSizeX:nonceSizeX+KeySize])
-
 	_, err = ea.Open(output[:0], encapsulated[:nonceSizeX], encapsulated[nonceSizeX:nonceSizeX+KeySize+overhead], nil)
 
-	// log.Printf("decapsulate: nonce = [%s]: %x", hash(encapsulated[:nonceSizeX]), encapsulated[:nonceSizeX])
-	// log.Printf("decapsulate: key = [%s]: %x", hash(output), output)
 	return err
-}
-
-func hash(data []byte) string {
-	h := sha256.New()
-	h.Write(data)
-	return hex.EncodeToString(h.Sum(nil))
 }

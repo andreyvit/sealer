@@ -97,3 +97,64 @@ func TestParseKeysAndString(t *testing.T) {
 		t.Fatalf("ParseKeys with commas returned %d keys, wanted 2", len(parsed))
 	}
 }
+
+func TestKeySeparators(t *testing.T) {
+	secret := strings.Repeat("ab", 32)
+	for _, name := range []string{":", "a b", " a", "a,b", ""} {
+		k := &Key{ID: PrintableID(name), Key: [32]byte{1}}
+		if name == "" && k.String() != ":01"+strings.Repeat("00", 31) {
+			t.Error("empty name changed")
+		}
+		parsed, err := ParseKey(k.String())
+		if err != nil || *parsed != *k {
+			t.Errorf("single key failed for %q", name)
+		}
+		keys, err := ParseKeys(Keys{k}.String())
+		if err != nil || len(keys) != 1 || *keys[0] != *k {
+			t.Errorf("key list failed for %q", name)
+		}
+	}
+	k, err := ParseKey("my key:" + secret)
+	if err != nil || k.ID != PrintableID("my key") {
+		t.Fatal("legacy name rejected")
+	}
+	keys := Keys{k}
+	if err := keys.Set("ok:" + secret + ",bad"); err == nil || len(keys) != 1 || keys[0] != k {
+		t.Fatal("failed Set changed keys")
+	}
+	if err := keys.Set("a:" + secret + "\nb:" + secret + "\tc:" + secret + "\u2003d:" + secret); err != nil || len(keys) != 4 || keys[0].ID != PrintableID("a") {
+		t.Fatal("failed to replace keys")
+	}
+}
+
+func TestParseKeyErrors(t *testing.T) {
+	for input, want := range map[string]error{
+		"missing":                         ErrInvalidKeyString,
+		"short:00":                        ErrInvalidKeyString,
+		"key:" + strings.Repeat("zz", 32): ErrInvalidKeyString,
+		strings.Repeat("zz", 32) + ":":    ErrInvalidKeyString,
+		strings.Repeat("a", 32) + ":":     ErrKeyNameTooLong,
+		"bad\tname:":                      ErrInvalidKeyName,
+	} {
+		if _, err := ParseKey(input); err != want {
+			t.Errorf("ParseKey(%q): got %v, want %v", input, err, want)
+		}
+	}
+}
+
+func FuzzParseKey(f *testing.F) {
+	for _, name := range []string{"", "a,b", "my key", strings.Repeat("ab", 32)} {
+		f.Add(name + ":" + strings.Repeat("01", 32))
+	}
+	f.Add("invalid")
+	f.Fuzz(func(t *testing.T, s string) {
+		k, err := ParseKey(s)
+		if err != nil {
+			return
+		}
+		keys, err := ParseKeys(k.String())
+		if err != nil || len(keys) != 1 || *keys[0] != *k {
+			t.Fatal("key did not round-trip")
+		}
+	})
+}

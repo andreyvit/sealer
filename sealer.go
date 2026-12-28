@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	// KeySize is the length of Cacha20-Poly1305 key (32 bytes).
+	// KeySize is the length of ChaCha20-Poly1305 key (32 bytes).
 	KeySize = chacha20poly1305.KeySize
 
 	// IDSize is the length of a user-defined key ID used by this package
@@ -23,8 +23,9 @@ const (
 )
 
 type SealOptions struct {
-	ChunkSize    int
-	ZstdLevel    int
+	ChunkSize int // Compressed bytes per chunk. Zero selects DefaultChunkSize.
+	ZstdLevel int // Reserved. Currently ignored.
+	// RandomReader is for tests only. Repeating its output reuses keys and nonces.
 	RandomReader io.Reader
 }
 

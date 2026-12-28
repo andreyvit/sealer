@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"strings"
+	"unicode"
 )
 
 var (
@@ -12,10 +13,9 @@ var (
 	ErrInvalidKeyName   = errors.New("invalid key name")
 )
 
-// Key is a user-provided encrypted key. It is used once per sealing operation,
-// to encapsulate (i.e. encrypt) an ephemeral file key. You can generate the key
-// bytes by reading from crypto/rand.Reader. NIST recommends that you limit
-// using a single key to no more than 2^32 Seal operations.
+// Key is a user-provided encryption key. XChaCha20-Poly1305 wraps each
+// file's ephemeral key with a random 192-bit nonce. Each stream supports
+// up to 2^32 - 1 non-final chunks and one final chunk.
 type Key struct {
 	ID  [IDSize]byte
 	Key [KeySize]byte
@@ -35,6 +35,7 @@ func isPrintableID(id [IDSize]byte) bool {
 	return true
 }
 
+// PrintableID truncates s to 31 bytes and pads the ID with spaces.
 func PrintableID(s string) [IDSize]byte {
 	if len(s) >= IDSize {
 		s = s[:IDSize-1]
@@ -47,9 +48,13 @@ func PrintableID(s string) [IDSize]byte {
 	return id
 }
 
+// String serializes the raw secret key. Never log the result.
 func (k *Key) String() string {
 	if isPrintableID(k.ID) {
-		return strings.TrimRight(string(k.ID[:]), " ") + ":" + hex.EncodeToString(k.Key[:])
+		name := strings.TrimRight(string(k.ID[:]), " ")
+		if !strings.ContainsAny(name, ":, ") {
+			return name + ":" + hex.EncodeToString(k.Key[:])
+		}
 	}
 	return hex.EncodeToString(k.ID[:]) + ":" + hex.EncodeToString(k.Key[:])
 }
@@ -104,7 +109,7 @@ func ParseKeys(s string) ([]*Key, error) {
 }
 
 func isWhitespaceOrComma(r rune) bool {
-	return r == ' ' || r == ','
+	return unicode.IsSpace(r) || r == ','
 }
 
 type Keys []*Key
@@ -113,6 +118,7 @@ func KeysVar(v *[]*Key) *Keys {
 	return (*Keys)(v)
 }
 
+// String serializes all raw secret keys. Never log the result.
 func (v Keys) String() string {
 	var buf strings.Builder
 	for i, k := range v {
@@ -128,7 +134,11 @@ func (v Keys) Get() any {
 	return []*Key(v)
 }
 
-func (v *Keys) Set(raw string) (err error) {
-	*v, err = ParseKeys(raw)
-	return
+// Set replaces the prior keys only if the entire list parses.
+func (v *Keys) Set(raw string) error {
+	keys, err := ParseKeys(raw)
+	if err == nil {
+		*v = keys
+	}
+	return err
 }

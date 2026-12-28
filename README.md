@@ -2,19 +2,9 @@
 
 [![Go reference](https://pkg.go.dev/badge/github.com/andreyvit/sealer.svg)](https://pkg.go.dev/github.com/andreyvit/sealer) [![Go Report Card](https://goreportcard.com/badge/github.com/andreyvit/sealer)](https://goreportcard.com/report/github.com/andreyvit/sealer)
 
-Provides io.Writer and io.Reader that transparently compresses and encrypts a stream of data using the modern best practices: zstd and ChaCha20-Poly1305 AEAD with an ephemeral key.
+Sealer compresses a stream with [zstd](https://pkg.go.dev/github.com/klauspost/compress/zstd) and encrypts it with [ChaCha20-Poly1305](https://pkg.go.dev/golang.org/x/crypto/chacha20poly1305). Use it to build your own encrypted file format.
 
-Has only two direct dependencies:
-
-* [golang.org/x/crypto/chacha20poly1305](https://pkg.go.dev/golang.org/x/crypto/chacha20poly1305)
-* [github.com/klauspost/compress/zstd](https://pkg.go.dev/github.com/klauspost/compress/zstd) (has zero dependencies), will be replaced with `compress/zstd` from stdlib [once this accepted Go proposal lands](https://github.com/golang/go/issues/62513).
-
-Sealer is a bit like [filippo.io/age](https://pkg.go.dev/filippo.io/age), but simpler and meant for custom encrypted file formats.
-
-* supports a custom unencrypted file header that comes before the data (the header is authenticated as part of the first encrypted block, so tampering and corruption will be detected);
-
-* single secret encryption key only (with a 32-byte user-definable KeyID so that you can look up the key in your system's keystore).
-
+Sealer has a simpler key model than [filippo.io/age](https://pkg.go.dev/filippo.io/age). You supply one secret key and a public 32-byte key ID. You can also prepend an unencrypted header of your own. Sealer authenticates both the ID and your header with the first chunk.
 
 ## Usage
 
@@ -39,8 +29,7 @@ import (
 )
 
 func main() {
-	key := &sealer.Key{}
-	copy(key.ID[:], "example-key")
+	key := &sealer.Key{ID: sealer.PrintableID("example-key")}
 	if _, err := io.ReadFull(cryptoRand.Reader, key.Key[:]); err != nil {
 		panic(err)
 	}
@@ -77,109 +66,48 @@ func main() {
 }
 ```
 
-Keep the key separate from the encrypted data. This example generates an ephemeral demo key; persist the key securely to reopen data later.
+Keep the secret key separate from the file. Save it securely if you want to reopen the file later.
 
-### Generating a key
+### Key IDs and key strings
 
-A key is just a `[32]byte` user-defined identifier and a `[32]byte` secret key material:
+Use any raw `[32]byte` as the ID. For short names, use `sealer.PrintableID("example-key")`. It truncates to 31 bytes and pads with spaces. If you used zero padding before, keep those exact bytes for lookups.
 
-```go
-key := &sealer.Key{}
-copy(key.ID[:], "YA_CAN_PUT_WHATEVER_YA_WANT_HERE")
+* `sealer.ParseKey` accepts `name:hexkey` or `hexid:hexkey`. Each hex field is 64 digits. Use a hex ID for names containing spaces, commas or colons.
+* `sealer.ParseKeys` accepts a list separated by commas or whitespace.
+* `*sealer.Keys` implements `flag.Getter`. Each successful `Set` replaces the list.
 
-_, err := io.ReadFull(cryptoRand.Reader, key.Key[:])
-if err != nil {
-	panic(err)
-}
-```
+**Never use secrets as flag defaults.** Go's `flag` package calls `String()` to capture defaults for `--help` and echoes invalid arguments in parse errors. Prefer loading keys from an environment variable or a key file. If command-line input is acceptable, start with an empty slice (`var keys []*sealer.Key`) and bind it with `sealer.KeysVar(&keys)`.
 
-32 bytes of Key ID is enough to hold an integer (or four), a UUID (or two), a string name, or SHA-256 hash of any data — the usage is up to you.
+**Never log keys.** `Key.String()` and `Keys.String()` include the raw secrets. Formatting a key pointer or a key list can expose them.
 
+### Streaming
 
-### Sealing (aka encrypting)
+Write to a temporary file or buffer. Publish it only after all writes and `w.Close()` succeed. Repeated calls to `w.Close()` return the first result.
 
-Example:
+**If the source fails, discard the temporary output and do not reuse the destination writer.** Calling `w.Close()` would mark partial data as complete, so skip it. zstd may still write to the destination in the background.
 
-```go
-// prefix is any []byte you want to prepend to the file, can be nil.
-w, err := sealer.Seal(outputWriter, key, prefix, sealer.SealOptions{})
-if err != nil {
-	panic(err)
-}
+Read your prefix first and pass those exact bytes to `Prepare`. The sealed data must run to EOF. If the file sits inside a larger stream, use `io.LimitReader` with the sealed length. Use `o.KeyID` to look up the key before calling `o.Open(key)`.
 
-for range 100 {
-	_, err := w.Write(data)
-	if err != nil {
-		panic(err)
-	}
-}
+Read to `io.EOF` before trusting that the data is complete. A successful `io.ReadAll` or `io.Copy` does this for you.
 
-// Very important to close the writer to write out the final chunk.
-err = w.Close()
-if err != nil {
-	panic(err)
-}
-```
+### SealOptions
 
-If you provide a prefix, `sealer.Seal` will write it to the beginning of the file.
+* `ChunkSize` sets the number of compressed bytes per chunk. Zero selects 32 KiB. The maximum is 1 MiB.
+* `ZstdLevel` is reserved and currently ignored.
+* `RandomReader` is for tests only. Leave it nil to use `crypto/rand.Reader`. Repeating its output reuses keys and nonces.
 
+### Wire format v0
 
-### Opening (aka decrypting)
+All integers are little-endian. After the optional prefix comes a 112-byte header with the version and chunk size (4 bytes each), key ID (32 bytes), random nonce (24 bytes) and per-file key wrapped with XChaCha20-Poly1305 (32 bytes plus a 16-byte tag).
 
-Read the prefix from `inputReader` before calling `Prepare`; pass those exact bytes as `prefix`. The complete example above shows the required order.
+Each chunk holds a 4-byte index, encrypted zstd data and a 16-byte ChaCha20-Poly1305 tag. The first chunk authenticates the prefix and header. Indices start at zero. The final chunk uses the marker `0xffffffff` and may be short or full. Its nonce includes the actual index and a final flag. A stream can contain up to 2³² − 1 non-final chunks.
 
-Example:
+## Design choices
 
-```go
-o, err := sealer.Prepare(inputReader, prefix)
-if err != nil {
-	panic(err)
-}
+Sealer has two direct dependencies:
 
-key := lookupKey(o.KeyID)
-
-r, err := o.Open(key)
-if err != nil {
-	panic(err)
-}
-
-// Read from r now, for example:
-var opened bytes.Buffer
-_, err = io.Copy(&opened, r)
-if err != nil {
-	panic(err)
-}
-```
-
-Unlike sealer, opener will not read the prefix for you — it assumes you've already read the file header to make sense of what it is. So if you want a prefix, read it yourself before calling `sealer.Prepare`:
-
-```go
-prefix := make([]byte, prefixLen)
-_, err := io.ReadFull(inputReader, prefix)
-if err != nil {
-	panic(err)
-}
-```
-
-
-## Encryption & Compression
-
-Uses modern best practices for cryptography:
-
-* ChaCha20-Poly1305 encryption;
-
-* ephemeral (i.e. per-file) encryption key that is encapsulated by the encryption key;
-
-* encapsulation uses XChaCha20-Poly1305 with a random 192-bit nonce;
-
-* encryption splits the file into chunks (32 KB by default) and uses deterministic nonces for these, marking the final chunk's nonce to detect trimming;
-
-* nothing of the above is configurable.
-
-ChaCha20-Poly1305 has been chosen as a modern and standardized cipher, ensuring wide availability and interoperability. NaCl's XSalsa20-Poly1305 would be similar, but it's not a standard so ChaCha20 seems like a better choice going forward. AES-256-GCM could also be used here, but ChaCha20 has fewer concerns about complicated attack scenarios.
-
-Before encryption, sealer applies zstd compression, it provides an excellent time/compression balance and has an [accepted proposal for inclusion in Go stdlib](https://github.com/golang/go/issues/62513). Until that happens, we use [github.com/klauspost/compress/zstd](https://pkg.go.dev/github.com/klauspost/compress/zstd) which is an excellent zero-dependency library.
-
+* `golang.org/x/crypto/chacha20poly1305` implements [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439). We chose ChaCha20-Poly1305 over NaCl's XSalsa20-Poly1305 for interoperability with a standard. It also avoids [AES-GCM timing concerns on systems without hardware AES support](https://pkg.go.dev/crypto/aes#pkg-overview).
+* `github.com/klauspost/compress/zstd` has no external dependencies. zstd balances speed and compression ratio. We plan to switch to the standard library's `compress/zstd` once [Go issue #62513](https://go.dev/issue/62513) lands.
 
 ## License
 

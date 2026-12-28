@@ -4,6 +4,7 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 
@@ -36,7 +37,6 @@ func Seal(out io.Writer, key *Key, outerPrefix []byte, opt SealOptions) (*Writer
 	if err != nil {
 		panic(err)
 	}
-	// log.Printf("enc: ephemeral key = [%s] %x", hash(encapsulated[nonceSizeX:nonceSizeX+KeySize]), encapsulated[nonceSizeX:nonceSizeX+KeySize])
 
 	// after this call, plaintext key is no longer on the stack (just in case)
 	encapsulate(key.Key[:], encapsulated[:])
@@ -68,20 +68,30 @@ func Seal(out io.Writer, key *Key, outerPrefix []byte, opt SealOptions) (*Writer
 }
 
 type Writer struct {
-	enc   encryptor
-	compr *zstd.Encoder
+	enc      encryptor
+	compr    *zstd.Encoder
+	closed   bool
+	closeErr error
 }
 
 func (w *Writer) Write(data []byte) (int, error) {
 	return w.compr.Write(data)
 }
 
+// Close marks the stream complete. Repeated calls return the first result.
+// If the source fails, discard the temporary output without publishing it.
+// Do not call Close, which would mark partial data as complete.
+// Do not reuse out because zstd may still write to it in the background.
 func (w *Writer) Close() error {
-	err := w.compr.Close()
-	if err != nil {
-		return err
+	if w.closed {
+		return w.closeErr
 	}
-	return w.enc.Close()
+	w.closed = true
+	w.closeErr = w.compr.Close()
+	if w.closeErr == nil {
+		w.closeErr = w.enc.Close()
+	}
+	return w.closeErr
 }
 
 type encryptor struct {
@@ -92,6 +102,7 @@ type encryptor struct {
 	outputBuf  []byte
 	chunkIndex uint32
 	aead       cipher.AEAD
+	closed     bool
 }
 
 func (w *encryptor) Write(data []byte) (int, error) {
@@ -105,7 +116,6 @@ func (w *encryptor) Write(data []byte) (int, error) {
 	if n > cs {
 		start := 0
 		for start+cs < n {
-			// log.Printf("enc: flushing: start = %d, cs = %d, n = %d", start, cs, n)
 			err := w.flush(buf[start:start+cs], false)
 			if err != nil {
 				return 0, err
@@ -113,12 +123,10 @@ func (w *encryptor) Write(data []byte) (int, error) {
 			start += cs
 		}
 		rem := n - start
-		// log.Printf("enc: after flush: start = %d, n = %d, rem = %d", start, n, rem)
 		if start > 0 {
 			copy(buf, buf[start:])
 		}
 		buf = buf[:rem]
-		// log.Printf("enc: final after flush: len(buf) = %d", len(buf))
 	}
 	w.buf = buf
 
@@ -134,6 +142,12 @@ func (w *encryptor) Close() error {
 }
 
 func (e *encryptor) flush(buf []byte, isFinal bool) error {
+	if e.closed {
+		return io.ErrClosedPipe
+	}
+	if !isFinal && e.chunkIndex == finalChunkIndex {
+		return errors.New("sealed stream exceeds maximum chunk count")
+	}
 	if e.prefix != nil {
 		_, err := e.out.Write(e.prefix)
 		if err != nil {
@@ -148,12 +162,13 @@ func (e *encryptor) flush(buf []byte, isFinal bool) error {
 
 	var nonce [nonceSizeS]byte
 	fillNonce(&nonce, e.chunkIndex, isFinal)
-	e.chunkIndex++
-
-	// log.Printf("enc: headerIndex = %d, prefix = %d [%s], nonce = %x, buf = %d [%s]: %x", headerIndex, len(e.prefix), hash(e.prefix), nonce[:], len(buf), hash(buf), buf)
+	if isFinal {
+		e.closed = true
+	} else {
+		e.chunkIndex++
+	}
 
 	sealed := e.aead.Seal(e.outputBuf[chunkHeaderSize:chunkHeaderSize], nonce[:], buf, e.prefix)
-	// log.Printf("enc: sealed = %d [%s]: %x", len(sealed), hash(sealed), sealed)
 	output := e.outputBuf[:chunkHeaderSize+len(sealed)]
 	e.prefix = nil
 
@@ -169,9 +184,5 @@ func encapsulate(key []byte, encapsulated []byte) {
 		panic(err)
 	}
 
-	// log.Printf("encapsulate: nonce = [%s]: %x", hash(encapsulated[:nonceSizeX]), encapsulated[:nonceSizeX])
-	// log.Printf("encapsulate: key = [%s]: %x", hash(encapsulated[nonceSizeX:nonceSizeX+KeySize]), encapsulated[nonceSizeX:nonceSizeX+KeySize])
-
 	ea.Seal(encapsulated[nonceSizeX:nonceSizeX], encapsulated[:nonceSizeX], encapsulated[nonceSizeX:nonceSizeX+KeySize], nil)
-	// log.Printf("encapsulate: sealed = [%s]: %x", hash(encapsulated[:]), encapsulated[:])
 }
