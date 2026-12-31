@@ -1,4 +1,3 @@
-// Package sealer provides transparent compression and encryption of data.
 package sealer
 
 import (
@@ -10,11 +9,10 @@ import (
 )
 
 const (
-	// KeySize is the length of ChaCha20-Poly1305 key (32 bytes).
+	// KeySize is the length of a ChaCha20-Poly1305 key in bytes (32).
 	KeySize = chacha20poly1305.KeySize
 
-	// IDSize is the length of a user-defined key ID used by this package
-	// (32 bytes).
+	// IDSize is the length of a user-defined key ID in bytes (32).
 	IDSize = 32
 
 	nonceSizeS = chacha20poly1305.NonceSize
@@ -22,24 +20,38 @@ const (
 	overhead   = chacha20poly1305.Overhead
 )
 
+// SealOptions configures [Seal]. The zero value is valid and selects
+// [DefaultChunkSize] and [crypto/rand.Reader].
 type SealOptions struct {
-	ChunkSize int // Compressed bytes per chunk. Zero selects DefaultChunkSize.
-	ZstdLevel int // Reserved. Currently ignored.
-	// RandomReader is for tests only. Repeating its output reuses keys and nonces.
+	// ChunkSize sets the number of compressed bytes per chunk. Zero selects
+	// [DefaultChunkSize]. Values above [MaxChunkSize] cause [Seal] to return
+	// [ErrChunkSizeTooLarge], and negative values panic.
+	ChunkSize int
+	// ZstdLevel is reserved for future compression level control and is
+	// currently ignored.
+	ZstdLevel int
+	// RandomReader supplies entropy for ephemeral keys and nonces. Leave it nil
+	// to use [crypto/rand.Reader]. For tests only: repeating its output reuses
+	// keys and nonces.
 	RandomReader io.Reader
 }
 
-// DefaultChunkSize is the default value of SealOptions.ChunkSize used by
-// the sealer.
+// DefaultChunkSize is the default [SealOptions.ChunkSize] (32 KiB) used when
+// ChunkSize is zero.
 const DefaultChunkSize int = 32 * 1024
 
-// MaxChunkSize is the maximum value of SealOptions.ChunkSize that can be
-// used by the sealer, and the maximum size that opener will accept,
-// in order to avoid DoS attacks when reading untrusted files.
+// MaxChunkSize is the maximum [SealOptions.ChunkSize] (1 MiB) accepted by
+// [Seal] and [Prepare]. Limiting chunk size bounds memory allocation when
+// reading untrusted streams.
 const MaxChunkSize int = 1024 * 1024
 
 var (
-	ErrChunkSizeTooLarge  = errors.New("chunk size too large")
+	// ErrChunkSizeTooLarge is returned by [Seal] when [SealOptions.ChunkSize]
+	// exceeds [MaxChunkSize], and by [Prepare] when a stream header specifies a
+	// chunk size of zero or greater than [MaxChunkSize].
+	ErrChunkSizeTooLarge = errors.New("chunk size too large")
+	// ErrUnsupportedVersion is returned by [Prepare] when a stream header has a
+	// nonzero version number (only version 0 is supported).
 	ErrUnsupportedVersion = errors.New("unsupported or corrupted sealed file")
 )
 

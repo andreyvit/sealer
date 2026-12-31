@@ -12,6 +12,16 @@ import (
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
+// Seal returns a [Writer] that compresses plaintext with zstd and writes a
+// sealed stream to out using key.
+//
+// outerPrefix is an optional unencrypted header written before the 112-byte
+// sealer header and authenticated as additional data on chunk 0. Callers must
+// pass the exact same bytes to [Prepare] when opening the stream.
+//
+// Seal returns [ErrChunkSizeTooLarge] if opt.ChunkSize exceeds [MaxChunkSize],
+// or an error if reading random bytes from opt.RandomReader fails. It panics
+// if opt.ChunkSize is negative.
 func Seal(out io.Writer, key *Key, outerPrefix []byte, opt SealOptions) (*Writer, error) {
 	if opt.ChunkSize == 0 {
 		opt.ChunkSize = DefaultChunkSize
@@ -67,6 +77,9 @@ func Seal(out io.Writer, key *Key, outerPrefix []byte, opt SealOptions) (*Writer
 	return w, nil
 }
 
+// Writer compresses and encrypts plaintext into a sealed stream. Create one
+// with [Seal] and call [Writer.Close] after writing all plaintext. Writer is
+// not safe for concurrent use.
 type Writer struct {
 	enc      encryptor
 	compr    *zstd.Encoder
@@ -74,14 +87,19 @@ type Writer struct {
 	closeErr error
 }
 
+// Write compresses and buffers data, encrypting and writing full chunks to the
+// underlying writer as compressed output accumulates.
 func (w *Writer) Write(data []byte) (int, error) {
 	return w.compr.Write(data)
 }
 
-// Close marks the stream complete. Repeated calls return the first result.
-// If the source fails, discard the temporary output without publishing it.
-// Do not call Close, which would mark partial data as complete.
-// Do not reuse out because zstd may still write to it in the background.
+// Close flushes the zstd encoder and writes the authenticated final chunk,
+// marking the stream complete. Repeated calls return the first result.
+//
+// Write to a temporary file or buffer and publish it only after all writes and
+// Close succeed. If the source fails, discard the temporary output without
+// calling Close (which would mark partial data as complete) and do not reuse
+// out, because zstd may still write to it in the background.
 func (w *Writer) Close() error {
 	if w.closed {
 		return w.closeErr

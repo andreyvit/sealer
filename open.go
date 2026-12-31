@@ -10,8 +10,18 @@ import (
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
-// Prepare reads the header after outerPrefix. The sealed stream must extend
-// to EOF. Use the returned KeyID to select a key for Open.
+// Prepare reads the 112-byte sealer header from in, positioned immediately
+// after outerPrefix, and returns an [Openable] carrying the public
+// [Openable.KeyID] needed to look up the decryption key for [Openable.Open].
+//
+// outerPrefix must match the exact unencrypted prefix passed to [Seal]; it is
+// authenticated during [Openable.Open]. The sealed stream in in must extend to
+// [io.EOF]; wrap embedded streams with [io.LimitReader].
+//
+// Prepare returns [ErrUnsupportedVersion] for unrecognized header versions,
+// [ErrChunkSizeTooLarge] if the header chunk size is zero or exceeds
+// [MaxChunkSize], or an error (such as [io.EOF] or [io.ErrUnexpectedEOF]) if
+// the header cannot be read.
 func Prepare(in io.Reader, outerPrefix []byte) (*Openable, error) {
 	oplen := len(outerPrefix)
 	prefix := make([]byte, oplen+headerSize)
@@ -43,7 +53,11 @@ func Prepare(in io.Reader, outerPrefix []byte) (*Openable, error) {
 	return opn, nil
 }
 
+// Openable holds the parsed header of a sealed stream returned by [Prepare].
+// Inspect KeyID to locate the matching [Key], then call [Openable.Open].
 type Openable struct {
+	// KeyID is the public 32-byte key identifier from the stream header.
+	// It is not authenticated until [Openable.Open] succeeds.
 	KeyID        [IDSize]byte
 	in           io.Reader
 	prefix       []byte
@@ -51,6 +65,12 @@ type Openable struct {
 	encapsulated [nonceSizeX + KeySize + overhead]byte
 }
 
+// Open decapsulates the per-file ephemeral key using key, decrypts and
+// authenticates chunk 0 together with outerPrefix and the sealer header, and
+// returns a [Reader] for the plaintext stream.
+//
+// Open returns an error if key has the wrong secret key, outerPrefix or the
+// header was altered, or the first chunk is missing or corrupted.
 func (opn *Openable) Open(key *Key) (*Reader, error) {
 	var ephemeralKey [KeySize]byte
 	err := decapsulate(ephemeralKey[:], key.Key[:], opn.encapsulated[:])
@@ -86,12 +106,18 @@ func (opn *Openable) Open(key *Key) (*Reader, error) {
 	return r, nil
 }
 
-// Reader returns plaintext. Read to io.EOF before trusting that the stream is complete.
+// Reader decrypts and decompresses a sealed stream returned by [Openable.Open].
+// Earlier chunks are authenticated as they are read. Truncation is detected
+// only when Read reaches the cut, so always read to [io.EOF] before trusting
+// that the stream is complete. Reader is not safe for concurrent use.
 type Reader struct {
 	decompr *zstd.Decoder
 	dec     decryptor
 }
 
+// Read decrypts, authenticates, and decompresses plaintext into p.
+// It returns [io.EOF] only after the authenticated final chunk and zstd stream
+// end cleanly.
 func (r *Reader) Read(p []byte) (n int, err error) {
 	return r.decompr.Read(p)
 }
